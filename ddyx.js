@@ -44,7 +44,7 @@ const SLOT_COUNT = 10;
         let mergedList = mergeTokens(manualList, storeList);
 
         if (mergedList.length === 0) {
-            $notification.post(TITLE, "❌ 执行失败", "未找到 Token！请在模块/插件参数填入账号1~10Token，或先去微信小程序抓包提取。");
+            $notification.post(TITLE, "❌ 执行失败", "未找到 Token！请在插件参数填入账号1~10Token，或先去微信小程序抓包提取。");
             return;
         }
 
@@ -69,59 +69,76 @@ const SLOT_COUNT = 10;
 });
 
 function getManualTokens() {
-    let queryMap = parseScriptQuery();
-    let argObj = {};
+    let manualList = [];
 
-    if (typeof $argument === "string" && $argument.trim()) {
-        $argument.split("&").forEach(pair => {
-            let idx = pair.indexOf("=");
-            if (idx > -1) {
-                let k = decodeURIComponent(pair.slice(0, idx)).trim();
-                let v = decodeURIComponent(pair.slice(idx + 1)).trim();
-                argObj[k] = v;
+    if (typeof $argument !== "undefined" && $argument !== null) {
+        if (Array.isArray($argument)) {
+            extractFromArray($argument);
+        } else if (typeof $argument === "string" && $argument.trim()) {
+            let trimmed = $argument.trim();
+            if (trimmed.startsWith("[")) {
+                try {
+                    let arr = JSON.parse(trimmed);
+                    if (Array.isArray(arr)) {
+                        extractFromArray(arr);
+                    }
+                } catch (e) {
+                    console.log("解析 $argument 数组失败: " + e);
+                }
+            } else if (trimmed.startsWith("{")) {
+                try {
+                    let obj = JSON.parse(trimmed);
+                    if (obj && typeof obj === "object") {
+                        for (let i = 1; i <= SLOT_COUNT; i++) {
+                            let val = obj[`账号${i}Token`] ?? obj[`t${i}`] ?? "";
+                            pushSlotToken(manualList, val, i);
+                        }
+                    }
+                } catch (e) {}
+            } else {
+                trimmed.split("&").forEach(pair => {
+                    let idx = pair.indexOf("=");
+                    if (idx > -1) {
+                        let k = decodeURIComponent(pair.slice(0, idx)).trim();
+                        let v = decodeURIComponent(pair.slice(idx + 1)).trim();
+                        let m = k.match(/^t(\d+)$/);
+                        if (m) {
+                            let slotIdx = parseInt(m[1], 10);
+                            if (slotIdx >= 1 && slotIdx <= SLOT_COUNT) {
+                                pushSlotToken(manualList, v, slotIdx);
+                            }
+                        }
+                    }
+                });
             }
-        });
-    } else if (typeof $argument === "object" && $argument !== null) {
-        Object.keys($argument).forEach(k => {
-            argObj[String(k).trim()] = String($argument[k] ?? "").trim();
-        });
-    }
-
-    let results = [];
-    for (let i = 1; i <= SLOT_COUNT; i++) {
-        let rawVal = (queryMap[`t${i}`] ?? argObj[`账号${i}Token`] ?? argObj[`t${i}`] ?? "").trim();
-        if (!rawVal || rawVal === "null" || rawVal.startsWith("{{{") || (rawVal.startsWith("{") && rawVal.endsWith("}"))) {
-            continue;
+        } else if (typeof $argument === "object") {
+            for (let i = 1; i <= SLOT_COUNT; i++) {
+                let val = $argument[`账号${i}Token`] ?? $argument[`t${i}`] ?? "";
+                pushSlotToken(manualList, val, i);
+            }
         }
-        let parts = rawVal.split("#");
-        let tk = parts[0].trim();
-        if (!tk || tk.length < 5) continue;
-
-        let remark = parts.slice(1).join("#").trim() || `手动账号${i}`;
-        results.push(`${tk}#${remark}`);
     }
-    return results;
+
+    function extractFromArray(arr) {
+        for (let i = 0; i < SLOT_COUNT && i < arr.length; i++) {
+            pushSlotToken(manualList, arr[i], i + 1);
+        }
+    }
+
+    return manualList;
 }
 
-function parseScriptQuery() {
-    let map = {};
-    let pathStr = (typeof $script !== "undefined" && $script && $script.scriptPath) ? $script.scriptPath : "";
-    let qIdx = pathStr.indexOf("?");
-    if (qIdx === -1) return map;
+function pushSlotToken(targetArr, raw, slotIndex) {
+    if (raw === undefined || raw === null) return;
+    let str = String(raw).trim();
+    if (!str || str === "null" || (str.startsWith("{") && str.endsWith("}"))) return;
 
-    let queryStr = pathStr.slice(qIdx + 1);
-    queryStr.split("&").forEach(item => {
-        if (!item) return;
-        let eqIdx = item.indexOf("=");
-        let key = eqIdx > -1 ? item.slice(0, eqIdx) : item;
-        let val = eqIdx > -1 ? item.slice(eqIdx + 1) : "";
-        try {
-            key = decodeURIComponent(key);
-            val = decodeURIComponent(val);
-        } catch (e) {}
-        map[key.trim()] = val.trim();
-    });
-    return map;
+    let hashIdx = str.indexOf("#");
+    let tk = (hashIdx > -1 ? str.slice(0, hashIdx) : str).trim();
+    if (!tk || tk.length < 5) return;
+
+    let remark = (hashIdx > -1 ? str.slice(hashIdx + 1).trim() : "") || `手动账号${slotIndex}`;
+    targetArr.push(`${tk}#${remark}`);
 }
 
 function mergeTokens(manualArr, storeArr) {
