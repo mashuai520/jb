@@ -1,6 +1,7 @@
 const TITLE = "铛铛一下";
 const STORE_KEY = "dd1x_tokens";
-const LOCK_KEY = "dd1x_grab_lock"; 
+const LOCK_KEY = "dd1x_grab_lock";
+const SLOT_COUNT = 10;
 
 !(async () => {
     if (typeof $request !== "undefined") {
@@ -12,49 +13,54 @@ const LOCK_KEY = "dd1x_grab_lock";
 
             let lastGrabTime = parseInt($persistentStore.read(LOCK_KEY) || "0");
             let nowTime = Date.now();
-            
+
             if (nowTime - lastGrabTime < 5000) {
                 console.log("拦截到并发请求，处于 5 秒冷却期内，静默跳过");
                 return;
             }
 
             let oldData = $persistentStore.read(STORE_KEY);
-            let tokenArr = oldData ? oldData.split('\n').filter(t => t) : [];
+            let tokenArr = oldData ? oldData.split('\n').map(t => t.trim()).filter(Boolean) : [];
+            let existingTokens = new Set(tokenArr.map(item => item.split('#')[0].trim()));
 
-            if (!tokenArr.includes(token)) {
-                tokenArr.push(token);
+            if (!existingTokens.has(token.trim())) {
+                tokenArr.push(token.trim());
                 $persistentStore.write(tokenArr.join('\n'), STORE_KEY);
                 $persistentStore.write(Date.now().toString(), LOCK_KEY);
-                
+
                 $notification.post(TITLE, "🎉 成功抓取 Token", `已保存第 ${tokenArr.length} 个账号。`);
                 console.log(`✅ Token 新增成功: ${token.substring(0, 15)}...`);
             } else {
                 console.log("✅ Token 已存在，静默跳过");
             }
         }
-    } 
-    else {
+    } else {
         console.log(`==== 开始执行 ${TITLE} 任务 ====`);
-        let tokenData = $persistentStore.read(STORE_KEY);
-        if (!tokenData) {
-            $notification.post(TITLE, "❌ 执行失败", "未找到 Token，请先去微信小程序抓包提取！");
+
+        let manualList = getManualTokens();
+        let storeData = $persistentStore.read(STORE_KEY) || "";
+        let storeList = storeData.split('\n').map(t => t.trim()).filter(Boolean);
+
+        let mergedList = mergeTokens(manualList, storeList);
+
+        if (mergedList.length === 0) {
+            $notification.post(TITLE, "❌ 执行失败", "未找到 Token！请在模块/插件参数填入账号1~10Token，或先去微信小程序抓包提取。");
             return;
         }
 
-        let tokenArr = tokenData.split('\n').filter(t => t);
-        console.log(`共检测到 ${tokenArr.length} 个账号，开始执行任务...`);
-        
+        console.log(`手动配置 ${manualList.length} 个，持久化存储 ${storeList.length} 个，去重合并后共 ${mergedList.length} 个账号...`);
+
         let allSummary = [];
 
-        for (let i = 0; i < tokenArr.length; i++) {
+        for (let i = 0; i < mergedList.length; i++) {
             console.log(`\n--- 正在执行账号 [${i + 1}] ---`);
-            let resultMsg = await runAccount(tokenArr[i], i + 1);
+            let resultMsg = await runAccount(mergedList[i], i + 1);
             allSummary.push(resultMsg);
-            if (i < tokenArr.length - 1) await sleep(3000);
+            if (i < mergedList.length - 1) await sleep(3000);
         }
-        
+
         console.log(`\n==== ${TITLE} 全部任务执行结束 ====`);
-        $notification.post(TITLE, `✅ 任务执行完毕 (共 ${tokenArr.length} 个账号)`, allSummary.join('\n\n'));
+        $notification.post(TITLE, `✅ 任务执行完毕 (共 ${mergedList.length} 个账号)`, allSummary.join('\n\n'));
     }
 })().catch(err => {
     console.log("❌ 脚本执行发生严重错误: " + err);
@@ -62,10 +68,90 @@ const LOCK_KEY = "dd1x_grab_lock";
     $done({});
 });
 
+function getManualTokens() {
+    let queryMap = parseScriptQuery();
+    let argObj = {};
+
+    if (typeof $argument === "string" && $argument.trim()) {
+        $argument.split("&").forEach(pair => {
+            let idx = pair.indexOf("=");
+            if (idx > -1) {
+                let k = decodeURIComponent(pair.slice(0, idx)).trim();
+                let v = decodeURIComponent(pair.slice(idx + 1)).trim();
+                argObj[k] = v;
+            }
+        });
+    } else if (typeof $argument === "object" && $argument !== null) {
+        Object.keys($argument).forEach(k => {
+            argObj[String(k).trim()] = String($argument[k] ?? "").trim();
+        });
+    }
+
+    let results = [];
+    for (let i = 1; i <= SLOT_COUNT; i++) {
+        let rawVal = (queryMap[`t${i}`] ?? argObj[`账号${i}Token`] ?? argObj[`t${i}`] ?? "").trim();
+        if (!rawVal || rawVal === "null" || rawVal.startsWith("{{{") || (rawVal.startsWith("{") && rawVal.endsWith("}"))) {
+            continue;
+        }
+        let parts = rawVal.split("#");
+        let tk = parts[0].trim();
+        if (!tk || tk.length < 5) continue;
+
+        let remark = parts.slice(1).join("#").trim() || `手动账号${i}`;
+        results.push(`${tk}#${remark}`);
+    }
+    return results;
+}
+
+function parseScriptQuery() {
+    let map = {};
+    let pathStr = (typeof $script !== "undefined" && $script && $script.scriptPath) ? $script.scriptPath : "";
+    let qIdx = pathStr.indexOf("?");
+    if (qIdx === -1) return map;
+
+    let queryStr = pathStr.slice(qIdx + 1);
+    queryStr.split("&").forEach(item => {
+        if (!item) return;
+        let eqIdx = item.indexOf("=");
+        let key = eqIdx > -1 ? item.slice(0, eqIdx) : item;
+        let val = eqIdx > -1 ? item.slice(eqIdx + 1) : "";
+        try {
+            key = decodeURIComponent(key);
+            val = decodeURIComponent(val);
+        } catch (e) {}
+        map[key.trim()] = val.trim();
+    });
+    return map;
+}
+
+function mergeTokens(manualArr, storeArr) {
+    let seen = new Set();
+    let finalArr = [];
+
+    for (let item of manualArr) {
+        let tk = item.split("#")[0].trim();
+        if (tk && !seen.has(tk)) {
+            seen.add(tk);
+            finalArr.push(item);
+        }
+    }
+
+    for (let item of storeArr) {
+        let tk = item.split("#")[0].trim();
+        if (tk && !seen.has(tk)) {
+            seen.add(tk);
+            finalArr.push(item);
+        }
+    }
+
+    return finalArr;
+}
+
 async function runAccount(tokenStr, index) {
-    let token = tokenStr.split('#')[0]; 
-    let remark = tokenStr.split('#')[1] || `账号[${index}]`;
-    
+    let hashIdx = tokenStr.indexOf("#");
+    let token = (hashIdx > -1 ? tokenStr.slice(0, hashIdx) : tokenStr).trim();
+    let remark = (hashIdx > -1 ? tokenStr.slice(hashIdx + 1).trim() : "") || `账号[${index}]`;
+
     const baseUrl = 'https://vues.dd1x.cn';
     const channelId = "154";
     const headers = {
@@ -89,10 +175,10 @@ async function runAccount(tokenStr, index) {
 
         let lotteryInfo = await request("GET", `${baseUrl}/front/activity/get_lottery_info?id=13&channelId=${channelId}`, headers);
         let drawChances = parseInt(lotteryInfo?.data?.member_count || 0);
-        
+
         let prizeList = [];
         for (let j = 0; j < drawChances; j++) {
-            await sleep(2000 + Math.random() * 1000); 
+            await sleep(2000 + Math.random() * 1000);
             let drawRes = await request("GET", `${baseUrl}/front/activity/get_lottery_result?id=13`, headers);
             if (drawRes && drawRes.code === 0) {
                 let prizeName = drawRes.data?.prizeName || drawRes.data?.goodName || "未知奖品";
@@ -109,7 +195,7 @@ async function runAccount(tokenStr, index) {
         if (totalMoney >= 0.3) {
             let tradeListRes = await request("GET", `${baseUrl}/api/h/get_withdrawal_trade_list`, headers);
             let tradeList = tradeListRes?.data || [];
-            
+
             let availableTrades = [];
             if (Array.isArray(tradeList)) {
                 availableTrades = tradeList.filter(item => item.disabled !== true && parseFloat(item.money || 0) > 0);
@@ -125,7 +211,7 @@ async function runAccount(tokenStr, index) {
                     "withdrawalDetailPojoList": availableTrades
                 });
                 let withdrawRes = await request("POST", `${baseUrl}/api/h/withdrawal`, headers, payload);
-                
+
                 if (withdrawRes && (withdrawRes.code === 0 || withdrawRes.msg === "success" || withdrawRes.message === "success")) {
                     summary.push(`💸 提现: 提现成功 ${moneyStr} 元`);
                     console.log(`[${remark}] 💸 提现成功: ${moneyStr} 元`);
@@ -156,7 +242,7 @@ function request(method, url, headers, body = null) {
         let callback = (error, response, data) => {
             if (error) resolve(null);
             else {
-                try { resolve(data ? JSON.parse(data) : null); } 
+                try { resolve(data ? JSON.parse(data) : null); }
                 catch (e) { resolve(data); }
             }
         };
@@ -166,6 +252,6 @@ function request(method, url, headers, body = null) {
     });
 }
 
-function sleep(ms) { 
-    return new Promise(resolve => setTimeout(resolve, ms)); 
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
 }
