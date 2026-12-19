@@ -5,7 +5,7 @@
  *
  * Loon 配置片段：
  * [Script]
- * http-request ^https?://client\.app\.coc\.10086\.cn/.*autoLogin script-path=https://raw.githubusercontent.com/mashuai520/jb/main/cmcc_capture.js,requires-body=true,timeout=20,argument="你的token",tag=cmccCapture
+ * http-request ^https?://client\.app\.coc\.10086\.cn/.*autoLogin script-path=https://cdn.jsdelivr.net/gh/mashuai520/jb@main/cmcc_capture.js,requires-body=true,timeout=20,argument="你的token",tag=cmccCapture
  * [MitM]
  * hostname = client.app.coc.10086.cn
  */
