@@ -1,74 +1,116 @@
 /**
- * 中国移动 appTokenLogin 抓包回传脚本 (Loon 3.5.2 新版插件对象参数)
- * 抓取 wx.10086.cn/qwhdsso/appTokenLogin 的 POST 请求体（明文 JSON），
- * 回传到私密 gist 的 app_token.json，用于生成/更新 CI 的 CMCC_APP_TOKEN。
+ * 中国移动 appTokenLogin 抓包脚本（Loon 3.5.1+ 新版 Script 语法）
  *
- * $argument 是插件对象：{ GitHubToken: "ghp_xxx", GistId: "xxx" }
- * （由配置里 script("...", {${GitHubToken}, ${GistId}}) 传入）
+ * 匹配 wx.10086.cn/qwhdsso/appTokenLogin 的 POST 请求体（明文 JSON），
+ * 取出 token / provinceCode / cityCode：
+ *   1) 一律发通知，展示完整值 —— 直接照抄进 config.json 的三个字段：
+ *        token        -> app_token
+ *        provinceCode -> province_code
+ *        cityCode     -> city_code
+ *   2) 若同时填写了 GitHubToken + GistId，则额外回传私密 gist 的
+ *      app_token.json（不覆盖 autoLogin 用的 capture.json）。
+ *
+ * 抓到一次后请关闭插件的「抓包开关」，避免重复通知/回传。
  */
-var arg = $argument;
-function argVal(name) {
-  if (arg && typeof arg === "object" && arg[name] != null) return String(arg[name]).trim();
-  var s = String(arg || "");
-  var m = s.match(new RegExp("(?:^|&)" + name + "=([^&]*)"));
-  return m ? decodeURIComponent(m[1]).trim() : "";
-}
-var token = argVal("GitHubToken");
-var GIST_ID = argVal("GistId");
+(function () {
+  function argVal(obj, name) {
+    if (obj && typeof obj === "object") {
+      var v = obj[name];
+      return v == null ? "" : String(v).trim();
+    }
+    var s = String(obj || "");
+    var m = s.match(new RegExp("(?:^|&)" + name + "=([^&]*)"));
+    return m ? decodeURIComponent(m[1]).trim() : "";
+  }
 
-var url = $request.url || "";
-// 严格二次校验：只处理 qwhdsso/appTokenLogin，避免误抓其他含 Login 的请求
-if (!/qwhdsso\/appTokenLogin/i.test(url)) { $done({}); return; }
+  function notify(title, subtitle, body) {
+    if (typeof $notification !== "undefined" && $notification &&
+        typeof $notification.post === "function") {
+      $notification.post(title, subtitle, body);
+    } else {
+      console.log(title + " | " + subtitle + " | " + body);
+    }
+  }
 
-var body = $request.body || "";
-var headers = $request.headers || {};
+  var arg = typeof $argument === "undefined" ? null : $argument;
+  var githubToken = argVal(arg, "GitHubToken");
+  var gistId = argVal(arg, "GistId");
 
-var parsed = null;
-try { parsed = JSON.parse(body); } catch (e) { parsed = null; }
-var appToken = parsed && parsed.token ? String(parsed.token) : "";
-var jwt = parsed && parsed.jwtToken ? String(parsed.jwtToken) : "";
+  var req = $request || {};
+  var url = req.url || "";
 
-var diag = "token=" + appToken.length + "字符, jwt=" + (jwt ? jwt.length + "字符" : "无") +
-  ", 省市=" + (parsed ? parsed.provinceCode + "/" + parsed.cityCode : "?") +
-  ", body=" + body.length;
+  // 严格二次校验，避免误抓其它含 Login 的请求
+  if (!/qwhdsso\/appTokenLogin/i.test(url)) {
+    console.log("非目标请求，跳过: " + url);
+    $done({});
+    return;
+  }
 
-// 单独抽出可直接使用的值，同时保留原始 body/headers 备查
-var payload = {
-  url: url,
-  captured_at: new Date().toISOString(),
-  app_token: appToken,
-  jwtToken: jwt,
-  provinceCode: parsed ? parsed.provinceCode : "",
-  cityCode: parsed ? parsed.cityCode : "",
-  userCheckId: parsed ? parsed.userCheckId : "",
-  carrierOperator: parsed ? parsed.carrierOperator : "",
-  appVersionCode: parsed ? parsed.appVersionCode : "",
-  body: body,
-  headers: headers
-};
+  var body = req.body || "";
+  var parsed = null;
+  try { parsed = JSON.parse(body); } catch (e) { parsed = null; }
 
-if (!token || !GIST_ID) {
-  $notification.post("CMCC抓到appTokenLogin(缺参数)", diag, "token=" + token + " gist=" + GIST_ID);
-  $done({}); return;
-}
+  var appToken = parsed && parsed.token ? String(parsed.token) : "";
+  var provinceCode = parsed && parsed.provinceCode != null ? String(parsed.provinceCode) : "";
+  var cityCode = parsed && parsed.cityCode != null ? String(parsed.cityCode) : "";
 
-$httpClient.patch({
-  url: "https://api.github.com/gists/" + GIST_ID,
-  headers: {
-    "Authorization": "token " + token,
-    "User-Agent": "Loon-CMCC-Capture",
-    "Accept": "application/vnd.github+json",
-    "Content-Type": "application/json"
-  },
-  body: JSON.stringify({
-    files: { "app_token.json": { content: JSON.stringify(payload, null, 2) } }
-  }),
-  timeout: 15000
-}, function (err, resp, data) {
-  var code = resp ? resp.status : 0;
-  var ok = !err && code >= 200 && code < 300;
-  $notification.post(ok ? "CMCC appToken 抓包成功" : "CMCC回传失败(" + code + ")",
-    diag,
-    ok ? "已回传 app_token.json，回对话继续" : String(err || code || data || "").slice(0, 120));
-  $done({});
-});
+  if (!appToken) {
+    notify("CMCC 抓包失败：未解析到 token",
+      "省市=" + provinceCode + "/" + cityCode,
+      "请确认抓的是 qwhdsso/appTokenLogin 的 POST 请求体，且 Loon 已开启 MitM 并信任证书。" +
+      "body 长度=" + body.length);
+    $done({});
+    return;
+  }
+
+  var place = provinceCode + "/" + cityCode;
+  console.log({ url: url, provinceCode: provinceCode, cityCode: cityCode, tokenLen: appToken.length });
+
+  // 主路径：通知展示完整值（长按可复制），照抄进 config.json
+  notify("CMCC appToken 已抓到 (" + place + ")",
+    "province_code=" + provinceCode + "  city_code=" + cityCode,
+    appToken);
+
+  // 可选：回传私密 gist（仅当两个参数都填了）
+  if (githubToken && gistId) {
+    var payload = {
+      url: url,
+      captured_at: new Date().toISOString(),
+      app_token: appToken,
+      provinceCode: provinceCode,
+      cityCode: cityCode,
+      province_code: provinceCode,
+      city_code: cityCode,
+      body: body,
+      headers: req.headers || {}
+    };
+    try {
+      $httpClient.patch({
+        url: "https://api.github.com/gists/" + gistId,
+        headers: {
+          "Authorization": "token " + githubToken,
+          "User-Agent": "Loon-CMCC-Capture",
+          "Accept": "application/vnd.github+json",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          files: { "app_token.json": { content: JSON.stringify(payload, null, 2) } }
+        }),
+        timeout: 15000
+      }, function (err, resp, data) {
+        var code = resp ? resp.status : 0;
+        var ok = !err && code >= 200 && code < 300;
+        notify(ok ? "CMCC gist 回传成功" : "CMCC gist 回传失败(" + code + ")",
+          place,
+          ok ? "app_token.json 已更新，记得关闭抓包开关"
+             : String((err && err.message) || code || data || "").slice(0, 160));
+        $done({});
+      });
+    } catch (e) {
+      notify("CMCC gist 回传异常", place, String(e && e.message || e).slice(0, 160));
+      $done({});
+    }
+  } else {
+    $done({});
+  }
+})();
