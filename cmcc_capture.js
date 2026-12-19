@@ -1,19 +1,21 @@
 /**
- * CMCC autoLogin 抓包回传脚本 (Loon http-request)
- * 冷启动中国移动 App 时拦截 autoLogin 请求，把 URL/Cookie/加密body 写入私密 gist。
- * token 通过 argument 传入，不硬编码到脚本里。
+ * 中国移动 autoLogin 抓包回传脚本 (Loon http-request)
+ * 拦截中国移动 App 冷启动时的一键登录请求，把 URL/Cookie/加密body 写入私密 gist。
  *
- * Loon 配置片段：
- * [Script]
- * http-request ^https?://client\.app\.coc\.10086\.cn/.*autoLogin script-path=https://cdn.jsdelivr.net/gh/mashuai520/jb@main/cmcc_capture.js,requires-body=true,timeout=20,argument="你的token",tag=cmccCapture
- * [MitM]
- * hostname = client.app.coc.10086.cn
+ * 参数（argument，查询串格式）：
+ *   token=<GitHub Token>&gist=<gist ID>
+ * 两者都从 argument 读取，不硬编码在脚本里。
  */
-var GIST_ID = "baa1269dae799d55e032c15430aa5885";
-var token = String($argument || "").trim();
+var arg = String($argument || "");
+function getArg(name) {
+  var m = arg.match(new RegExp("(?:^|&)" + name + "=([^&]*)"));
+  return m ? decodeURIComponent(m[1]) : "";
+}
+var token = getArg("token").trim();
+var GIST_ID = getArg("gist").trim();
+
 var url = $request.url || "";
 var body = $request.body || "";
-
 if (url.indexOf("autoLogin") < 0) { $done({}); return; }
 
 var headers = $request.headers || {};
@@ -22,8 +24,8 @@ for (var k in headers) {
   if (String(k).toLowerCase() === "cookie") { cookie = headers[k]; break; }
 }
 
-if (!token) {
-  $notification.post("CMCC抓包失败", "缺 token", "argument 里填 GitHub token");
+if (!token || !GIST_ID) {
+  $notification.post("CMCC抓包失败", "参数缺失", "请在配置参数里填 GitHub Token 和 gist ID");
   $done({}); return;
 }
 
