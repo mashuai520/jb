@@ -121,5 +121,12 @@ function main() {
 if (typeof module !== "undefined" && module.exports) {
   module.exports = { main: main };
 } else {
-  main();
+  // 兜底：任何未捕获异常都必须放行请求，否则 http-request 脚本不调用 $done()，
+  // App 的签到页会一直转圈/卡住。放行后最坏只是本次没抓到凭证，不影响页面。
+  try {
+    main();
+  } catch (e) {
+    try { console.log("[" + ENV_NAME + "] 抓包脚本异常: " + ((e && e.message) || e)); } catch (_) {}
+    if (typeof $done !== "undefined") { try { $done({}); } catch (_) {} }
+  }
 }

@@ -533,7 +533,15 @@ async function main() {
   var arg = parseArgument();
   // 出站策略：模块参数 policy（策略组名）。留空 = 默认直连；直连到 wx.10086.cn 挂起时
   // 填你的代理策略组名（如 VPS 节点组），请求改走代理。
-  if (arg.policy && String(arg.policy).trim()) HTTP_POLICY = String(arg.policy).trim();
+  // 出站策略：Loon 老式 script-path 语法（argument=...&policy={policy}）在新版 Loon 中
+  // 不会替换 {policy} 占位符，会把字面量 "{policy}" 原样传进来。若把它当作策略组名
+  // 塞给 $httpClient 的 opts.policy，Loon 内部会抛 "o is not a function" 异常并中断
+  // 签到/保活（引擎级异常，JS try-catch 兜不住，还会导致 $done() 不执行、页面挂起）。
+  // 这里过滤掉这类未替换的占位符字面量，回落到默认直连。
+  if (arg.policy) {
+    var pv = String(arg.policy).trim();
+    if (pv && !/[{}]/.test(pv) && pv !== "undefined" && pv !== "null") HTTP_POLICY = pv;
+  }
   if (arg.timeout && Number(arg.timeout) > 0) HTTP_TIMEOUT = Number(arg.timeout);
   var mode = String(arg.mode || arg.run || "checkin").toLowerCase();
   if (mode !== "keepalive" && mode !== "checkin") mode = "checkin";
