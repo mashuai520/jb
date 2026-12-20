@@ -543,7 +543,10 @@ async function main() {
     if (pv && !/[{}]/.test(pv) && pv !== "undefined" && pv !== "null") HTTP_POLICY = pv;
   }
   if (arg.timeout && Number(arg.timeout) > 0) HTTP_TIMEOUT = Number(arg.timeout);
-  var mode = String(arg.mode || arg.run || "checkin").toLowerCase();
+  // mode 来源：新版 Loon 插件对象参数把 mode 拆成 signMode / keepMode 两个
+  // [Argument]（对象参数只能引用已声明参数，不能写固定字面量），旧版则从
+  // mode / run 字符串参数读取。两条 cron 各带一个，脚本据此区分签到与保活。
+  var mode = String(arg.mode || arg.signMode || arg.keepMode || arg.run || "checkin").toLowerCase();
   if (mode !== "keepalive" && mode !== "checkin") mode = "checkin";
   // 保活开关：模块参数 keepalive=false 时，每小时的保活任务直接跳过
   if (mode === "keepalive") {
