@@ -1,17 +1,16 @@
 /**
  * 快音 KY_AUTH 抓取脚本
- * 抓取 api.kaixinyf.cn/passport/get_token 刷新请求，
- * 从请求头 device-id 与请求体 refresh_token 组装 KY_AUTH=device_id#refresh_token[#备注]
- * 兼容 Loon / Surge / Quantumult X，多账号自动去重保存。
+ * 从 api.kaixinyf.cn 的任意请求中抓取：
+ *   device-id      -> 请求头 device-id
+ *   refresh_token  -> Cookie 里的 refresh_token=xxx（iOS 客户端实测在 Cookie 中）
+ * 组装 KY_AUTH = device_id#refresh_token[#备注]
+ * 兼容 Loon / Surge / Quantumult X，多账号自动去重，抓不到则静默放行。
  */
 'use strict';
 
 const STORE_KEY = 'ky_auth_list';
 
 // ---------- 环境兼容层 ----------
-function isQX() { return typeof $task !== 'undefined'; }
-function isSurgeOrLoon() { return typeof $httpClient !== 'undefined' || typeof $loon !== 'undefined'; }
-
 function getStore(key) {
     try {
         if (typeof $persistentStore !== 'undefined') return $persistentStore.read(key);
@@ -39,10 +38,27 @@ function lowerHeaders(h) {
     for (const k in (h || {})) out[k.toLowerCase()] = h[k];
     return out;
 }
+// Cookie 可能是单个合并字符串，也可能拆成多个 cookie 头，这里统一解析
+function parseCookies(headers) {
+    const jar = {};
+    for (const k in headers) {
+        if (k.toLowerCase() !== 'cookie') continue;
+        let v = headers[k];
+        if (Array.isArray(v)) v = v.join('; ');
+        String(v).split(';').forEach(function (pair) {
+            const i = pair.indexOf('=');
+            if (i < 0) return;
+            const ck = pair.slice(0, i).trim();
+            let cv = pair.slice(i + 1).trim();
+            try { cv = decodeURIComponent(cv); } catch (e) {}
+            jar[ck.toLowerCase()] = cv;
+        });
+    }
+    return jar;
+}
 function decodeForm(body) {
     const obj = {};
     if (!body) return obj;
-    // 支持 form-urlencoded 与 JSON 两种请求体
     try {
         const j = JSON.parse(body);
         if (j && typeof j === 'object') {
@@ -68,25 +84,20 @@ function mask(v) {
 !(function () {
     try {
         if (typeof $request === 'undefined') {
-            console.log('⚠️ 非抓包环境，跳过。');
-            if (typeof $done !== 'undefined') $done({});
-            return;
-        }
-
-        const url = $request.url || '';
-        // 只处理 get_token / 登录相关请求，避免误抓
-        if (!/passport\/get_token|passport\/login/i.test(url)) {
             if (typeof $done !== 'undefined') $done({});
             return;
         }
 
         const headers = lowerHeaders($request.headers);
+        const cookies = parseCookies(headers);
         const bodyObj = decodeForm($request.body);
 
-        // device_id：优先请求头 device-id，其次请求参数
-        let deviceId = headers['device-id'] || headers['device_id'] || bodyObj['device_id'] || '';
-        // refresh_token：优先请求体，其次请求头
-        let refreshToken = bodyObj['refresh_token'] || headers['refresh-token'] || '';
+        // device_id：请求头 device-id 优先（iOS 实测在此），其次 cookie / 请求体
+        let deviceId = headers['device-id'] || headers['device_id'] ||
+                       cookies['device_id'] || bodyObj['device_id'] || '';
+        // refresh_token：Cookie 优先（iOS 实测在此），其次请求体 / 请求头
+        let refreshToken = cookies['refresh_token'] || bodyObj['refresh_token'] ||
+                           headers['refresh-token'] || '';
 
         // 备注：支持通过 $argument 传入（可选）
         let note = '';
@@ -98,12 +109,18 @@ function mask(v) {
         refreshToken = String(refreshToken).trim();
 
         if (!deviceId || !refreshToken) {
-            console.log('⚠️ 未捕获到完整凭证 (device_id / refresh_token)');
+            // 高频请求里大部分不含凭证，静默放行，避免刷屏
+            return;
+        }
+
+        // 只接受 JWT 形态的 refresh_token，避免抓到脏值
+        if (refreshToken.indexOf('eyJ') !== 0) {
+            console.log('⚠️ refresh_token 形态异常，已跳过: ' + refreshToken.slice(0, 20));
             if (typeof $done !== 'undefined') $done({});
             return;
         }
 
-        // 组装 KY_AUTH
+        // 组装 KY_AUTH（顺序：device_id#refresh_token）
         const auth = deviceId + '#' + refreshToken + (note ? '#' + note : '');
 
         // 读取已有列表并去重（按 device_id）
@@ -142,7 +159,7 @@ function mask(v) {
                 '完整 KY_AUTH 已打印至日志，请前往日志复制。'
             );
         } else {
-            console.log('🤫 该账号凭证已存在，静默放行。');
+            console.log('🤫 该账号凭证未变化，静默放行。');
         }
     } catch (e) {
         console.log('❌ 快音凭证脚本异常: ' + e);
