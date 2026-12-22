@@ -37,6 +37,13 @@ var BUSY_RETRY_MS = 500;
 var REQ_TIMEOUT = 20000; // ms，Loon 单位毫秒
 var MANUAL_WX = {};      // 备注 -> {openid, nickname}
 
+// ---------- 内置账号（预置 userid，无需抓包；openid/nickname 仍需抓包或"微信绑定"参数补充）----------
+// 酷狗提现接口 token 参数即 userid，两者填同一值；mid/dfid 自动从 token 派生。
+// 注意：token 属敏感凭证，写入公开仓库有泄露风险。
+var BUILTIN_ACCOUNTS = [
+    { remark: '内置账号1', uid: 'o6Omyt-PSJAc3FRSrtAVnVhI8oTo', token: 'o6Omyt-PSJAc3FRSrtAVnVhI8oTo' }
+];
+
 // 错误码
 var ERR_BUSY = ['31218', '31209'];
 var ERR_NEED_VERIFY = '50019';
@@ -268,7 +275,7 @@ function grabAccount(acc, onFinish) {
         if (manual.nickname) wx.nickname = manual.nickname;
     }
     if (!wx.openid) {
-        onFinish({ remark: acc.remark || mask(acc.uid), ok: false, reason: 'no_wx', text: '缺微信openid' });
+        onFinish({ remark: acc.remark || mask(acc.uid), ok: false, reason: 'no_wx', text: '缺微信openid，请在微信绑定填 userid#openid#昵称' });
         return;
     }
     // 预热：余额 + 档位
@@ -379,6 +386,20 @@ function grabAccount(acc, onFinish) {
         var raw = getStore(STORE_KEY);
         var list = [];
         try { var parsed = JSON.parse(raw); if (Array.isArray(parsed)) list = parsed; } catch (e) {}
+
+        // 合并内置账号：抓包账号优先，内置只补抓包里没有的 uid
+        if (BUILTIN_ACCOUNTS && BUILTIN_ACCOUNTS.length) {
+            BUILTIN_ACCOUNTS.forEach(function (b) {
+                if (!b.uid) return;
+                for (var i = 0; i < list.length; i++) { if (list[i].uid === b.uid) return; }
+                var acc2 = {};
+                for (var k in b) { if (Object.prototype.hasOwnProperty.call(b, k)) acc2[k] = b[k]; }
+                if (!acc2.token) acc2.token = b.uid;
+                if (!acc2.mid) acc2.mid = deriveMid(acc2.token);
+                if (!acc2.dfid) acc2.dfid = acc2.mid;
+                list.push(acc2);
+            });
+        }
 
         if (!list.length) {
             notify('🎵 酷狗抢提现', '未找到凭证', '请先用抓包插件在酷狗 App 提现页抓一次 token/openid。');
