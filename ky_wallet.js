@@ -1,16 +1,18 @@
 /**
- * 快音钱包数据推送脚本 (Loon / Surge / Quantumult X)
- * 抓取快音 App 钱包接口的响应体，提取：
- *   余额总额 / 可用 / 可提  <- /api/me/wallet (data.profile)
- *   金币                    <- /api/welfare/myWelfareNew (data.userInfo)
- * 两个接口的数据累积到同一快照，凑齐后弹通知推送：
- *   钱包: 余额总额=X元 可用=X元 可提=X元 金币=X
+ * 快音钱包数据脚本 (Loon / Surge / Quantumult X)
+ *
+ * 两种运行模式，脚本自动识别：
+ *   1) 抓包模式（http-response）：拦截钱包/福利接口响应，静默提取金额与金币写入快照，不弹通知。
+ *   2) 定时模式（cron，每天 9:30）：读取快照，推送一次完整的钱包信息（金额 + 金币）。
+ *
+ * 提取字段：
+ *   余额总额 / 可用 / 可提 <- /api/me/wallet (data.profile)
+ *   金币                   <- /api/welfare/myWelfareNew (data.userInfo)
  *
  * 特性：
- *  - 字段名宽松匹配（递归查找 + 多别名），兼容 iOS/Android 响应差异
- *  - 数据有变化才弹通知，避免高频请求刷屏
- *  - 缺失字段显示 —，不再出现 None
- *  - 多账号按 device-id 区分（可选）
+ * - 字段名宽松匹配（递归查找 + 多别名），兼容 iOS/Android 响应差异
+ * - 抓包静默，不再每次请求都弹通知，避免刷屏
+ * - 缺失字段显示 —，不再出现 None
  */
 'use strict';
 
@@ -46,11 +48,9 @@ function done() {
 function deepFind(obj, keys) {
     if (!obj || typeof obj !== 'object') return null;
     const want = Array.isArray(keys) ? keys : [keys];
-    // 先在本层找
     for (const k of want) {
         if (obj[k] !== undefined && obj[k] !== null && obj[k] !== '') return obj[k];
     }
-    // 再递归下一层（限制深度，避免过深）
     for (const key in obj) {
         const v = obj[key];
         if (v && typeof v === 'object') {
@@ -79,7 +79,6 @@ function findCoin(json) {
             if (c !== null) return c;
         }
     }
-    // 兜底：全局找，但排除 piggy 子树
     const clone = JSON.parse(JSON.stringify(json));
     if (clone.data && clone.data.piggy) delete clone.data.piggy;
     if (clone.piggy) delete clone.piggy;
@@ -93,77 +92,87 @@ function nowStr() {
         const d = new Date();
         const p = n => String(n).padStart(2, '0');
         return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
-    } catch (e) { return ''; }
+    } catch (e) {
+        return '';
+    }
+}
+function readSnap() {
+    try {
+        const saved = getStore(STORE_KEY);
+        if (saved) {
+            const p = JSON.parse(saved);
+            if (p && typeof p === 'object') return p;
+        }
+    } catch (e) {}
+    return {};
+}
+function walletLine(snap) {
+    return `钱包: 余额总额=${fmt(snap.balance_total)}元 可用=${fmt(snap.balance_available)}元 可提=${fmt(snap.balance_withdrawable)}元 金币=${fmt(snap.coin)}`;
 }
 
-// ---------- 主逻辑 ----------
+// ---------- 模式识别 ----------
+// cron 定时脚本没有 $request / $response；插件里也可显式传 argument="push"
+function isPushMode() {
+    try {
+        if (typeof $argument !== 'undefined' && $argument) {
+            const a = String($argument).toLowerCase();
+            if (a.indexOf('push') >= 0) return true;
+            if (a.indexOf('capture') >= 0) return false;
+        }
+    } catch (e) {}
+    return (typeof $request === 'undefined' && typeof $response === 'undefined');
+}
+
+// ---------- 抓包模式：静默写入快照，不推送 ----------
+function captureMode() {
+    if (typeof $response === 'undefined' || !$response.body) { done(); return; }
+    const json = parseBody($response.body);
+    if (!json || Object.keys(json).length === 0) { done(); return; }
+
+    const snap = readSnap();
+    let hit = false;
+    const balTotal = deepFind(json, ['balance_total', 'balanceTotal', 'total_balance']);
+    const balAvail = deepFind(json, ['balance_available', 'balanceAvailable', 'available_balance']);
+    const balWith = deepFind(json, ['balance_withdrawable', 'balanceWithdrawable', 'withdrawable_balance']);
+    const coin = findCoin(json);
+    if (balTotal !== null) { snap.balance_total = balTotal; hit = true; }
+    if (balAvail !== null) { snap.balance_available = balAvail; hit = true; }
+    if (balWith !== null) { snap.balance_withdrawable = balWith; hit = true; }
+    if (coin !== null) { snap.coin = coin; hit = true; }
+    if (!hit) { done(); return; }
+
+    snap.updatedAt = nowStr();
+    setStore(JSON.stringify(snap), STORE_KEY);
+    console.log('💰 [快音] 钱包快照已静默更新：' + walletLine(snap));
+    done();
+}
+
+// ---------- 定时模式：读取快照，推送一次钱包信息 ----------
+function pushMode() {
+    const snap = readSnap();
+    const line = walletLine(snap);
+    if (!snap || Object.keys(snap).length === 0) {
+        console.log('⚠️ [快音] 暂无钱包快照，等待 App 抓包后再推送。');
+        notify('💰 快音钱包', '今日暂无数据', '尚未抓到钱包数据，请打开快音 App 触发一次。');
+        done();
+        return;
+    }
+    console.log('💰 [快音] 每日钱包推送：\n' + line);
+    notify(
+        '💰 快音钱包',
+        `余额 ${fmt(snap.balance_total)}元 · 金币 ${fmt(snap.coin)}`,
+        line + (snap.updatedAt ? `\n（数据更新于 ${snap.updatedAt}）` : '')
+    );
+    done();
+}
+
+// ---------- 入口 ----------
 !(function () {
     try {
-        if (typeof $request === 'undefined' || typeof $response === 'undefined' || !$response.body) {
-            done();
-            return;
-        }
-
-        const url = String($request.url || '');
-        const json = parseBody($response.body);
-        if (!json || Object.keys(json).length === 0) {
-            done();
-            return;
-        }
-
-        // 读取已有快照
-        let snap = {};
-        try {
-            const saved = getStore(STORE_KEY);
-            if (saved) {
-                const p = JSON.parse(saved);
-                if (p && typeof p === 'object') snap = p;
-            }
-        } catch (e) { snap = {}; }
-
-        // 统一做全字段宽松提取：无论哪个接口返回，只要响应体里出现钱包字段就抓。
-        // （iOS/Android 响应结构不同，钱包接口可能带金币、福利接口也可能带余额）
-        let hit = false;
-        const balTotal = deepFind(json, ['balance_total', 'balanceTotal', 'total_balance']);
-        const balAvail = deepFind(json, ['balance_available', 'balanceAvailable', 'available_balance']);
-        const balWith  = deepFind(json, ['balance_withdrawable', 'balanceWithdrawable', 'withdrawable_balance']);
-        const coin     = findCoin(json);
-
-        if (balTotal !== null) { snap.balance_total = balTotal; hit = true; }
-        if (balAvail !== null) { snap.balance_available = balAvail; hit = true; }
-        if (balWith  !== null) { snap.balance_withdrawable = balWith;  hit = true; }
-        if (coin     !== null) { snap.coin = coin; hit = true; }
-
-        if (!hit) {
-            done();
-            return;
-        }
-
-        snap.updatedAt = nowStr();
-        setStore(JSON.stringify(snap), STORE_KEY);
-
-        // 构造推送文案
-        const line = `钱包: 余额总额=${fmt(snap.balance_total)}元 可用=${fmt(snap.balance_available)}元 可提=${fmt(snap.balance_withdrawable)}元 金币=${fmt(snap.coin)}`;
-
-        // 仅当数据变化（去掉时间戳后对比）才弹通知，避免刷屏
-        const core = { balance_total: snap.balance_total, balance_available: snap.balance_available,
-                       balance_withdrawable: snap.balance_withdrawable, coin: snap.coin };
-        const lastCore = getStore(STORE_KEY + '_last');
-        if (lastCore && lastCore === JSON.stringify(core)) {
-            console.log('🤫 钱包数据未变化，静默放行。');
-            done();
-            return;
-        }
-        setStore(JSON.stringify(core), STORE_KEY + '_last');
-
-        console.log('💰 [快音] 钱包数据已捕获：\n' + line);
-        notify(
-            '💰 快音钱包',
-            `余额 ${fmt(snap.balance_total)}元 · 金币 ${fmt(snap.coin)}`,
-            line + (snap.updatedAt ? `\n（更新于 ${snap.updatedAt}）` : '')
-        );
+        if (isPushMode()) pushMode();
+        else captureMode();
     } catch (e) {
         console.log('❌ 快音钱包脚本异常: ' + e);
+        done();
     }
-    done();
 })();
