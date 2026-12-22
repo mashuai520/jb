@@ -184,14 +184,15 @@ function reqHeaders(deviceId, accessToken, includeAccess) {
 }
 function httpPost(url, params, headers, cb) {
     try {
-        $httpClient.post({ url: url, headers: headers, body: urlencode(params), timeout: 25 },
+        // Loon 的 timeout 单位是毫秒（不是秒）；强制直连，避免全局代理把国内接口走到境外节点
+        $httpClient.post({ url: url, headers: headers, body: urlencode(params), timeout: 20000, node: 'DIRECT', 'auto-redirect': true },
             function (error, response, data) {
-                if (error) { console.log('⚠️ 请求失败: ' + error); cb(null); return; }
-                try { cb(JSON.parse(data)); } catch (e) { console.log('⚠️ 响应解析失败: ' + String(e).slice(0, 120)); cb(null); }
+                if (error) { console.log('⚠️ 网络请求失败: ' + error); cb({ __neterr: String(error) }); return; }
+                try { cb(JSON.parse(data)); } catch (e) { console.log('⚠️ 响应解析失败: ' + String(e).slice(0, 120)); cb({ __parseerr: String(e) }); }
             });
     } catch (e) {
         console.log('⚠️ HTTP 异常: ' + e);
-        cb(null);
+        cb({ __neterr: String(e) });
     }
 }
 
@@ -221,14 +222,15 @@ function readAccounts() {
 // ---------- 业务流程 ----------
 function login(deviceId, refreshToken, cb) {
     var keys = ['apple', 'grape', 'mango'];
-    var i = 0;
+    var i = 0, netErr = 0;
     function next() {
-        if (i >= keys.length) { cb(null); return; }
+        if (i >= keys.length) { cb(null, netErr); return; }
         var kn = keys[i++];
         httpPost(API + '/passport/get_token', loginParams(deviceId, refreshToken, kn),
             reqHeaders(deviceId, '', false), function (j) {
+                if (j && j.__neterr) { netErr++; next(); return; }   // 网络错误：换 key 重试，不算 token 失效
                 if (j && String(j.code) === '0' && j.data && j.data.access_token) {
-                    cb({ access: j.data.access_token, refresh: j.data.refresh_token || '' });
+                    cb({ access: j.data.access_token, refresh: j.data.refresh_token || '' }, netErr);
                 } else {
                     next();
                 }
@@ -239,6 +241,7 @@ function login(deviceId, refreshToken, cb) {
 function fetchWallet(access, deviceId, cb) {
     var p = signedExtra({}, 'grape', access, 'access_token', deviceId);
     httpPost(H5 + '/api/me/wallet', p, reqHeaders(deviceId, access, true), function (j) {
+        if (j && j.__neterr) { cb(null); return; }   // 网络错误直接返回，交由上层提示
         var prof = (j && j.data && j.data.profile) || {};
         var total = prof.balance_total, avail = prof.balance_available,
             withdraw = prof.balance_withdrawable, coin = prof.coin;
@@ -261,15 +264,25 @@ function mask(id) { return id && id.length > 8 ? id.slice(0, 4) + '****' + id.sl
 function runAccounts(accounts, idx) {
     if (idx >= accounts.length) { done(); return; }
     var acc = accounts[idx];
-    login(acc.id, acc.rt, function (res) {
+    login(acc.id, acc.rt, function (res, netErr) {
         if (!res) {
-            notify('💰 快音钱包', '账号 ' + mask(acc.id) + ' 登录失败',
-                'refresh_token 可能已过期，请重新用 ky.js 抓取凭证。');
+            if (netErr === 3) {
+                notify('💰 快音钱包', '网络请求超时',
+                    '3 次请求均超时，请检查设备网络；若 Loon 开了全局代理，脚本已尝试直连 api.kaixinyf.cn。');
+            } else {
+                notify('💰 快音钱包', '账号 ' + mask(acc.id) + ' 登录失败',
+                    'refresh_token 可能已过期，请重新用 ky.js 抓取凭证。');
+            }
             runAccounts(accounts, idx + 1);
             return;
         }
         if (res.refresh && res.refresh !== acc.rt) setStore(res.refresh, RT_PREFIX + acc.id);
         fetchWallet(res.access, acc.id, function (snap) {
+            if (!snap) {
+                notify('💰 快音钱包', '钱包查询失败', '登录成功但钱包接口请求超时，请检查网络后重试。');
+                runAccounts(accounts, idx + 1);
+                return;
+            }
             var title = '💰 快音钱包';
             var sub = '余额 ' + fmt(snap.total) + '元 · 金币 ' + fmt(snap.coin);
             var body = '余额总额=' + fmt(snap.total) + '元 可用=' + fmt(snap.avail) +
