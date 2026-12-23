@@ -1,106 +1,220 @@
-/**
- * 接口由贰月红大佬提供，感谢贰月红大佬。
+/*
+ * ikuuu (SSPANEL) 每日签到 —— Cookie 版
+ * 站点 2026 年起登录接入极验 Geetest V4，账密接口无法自动过验证；
+ * 改为抓包/手动保存浏览器登录后的完整 Cookie，直接 POST /user/checkin。
+ * 参考：a162276220/ikuuu_checkIn、LeaderOnePro/jichang_checkin
  */
-let account = '';
-let silent = false;
+(function () {
+  'use strict';
 
-const arg = typeof $argument !== 'undefined' ? $argument : '';
+  var STORE_KEY = 'ikuuu_cookie';
+  var DEFAULT_DOMAIN = 'https://ikuuu.top';
+  var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+  var ALREADY_HINTS = ['已经签到', '已签到', '签到过了', '已打卡', 'already'];
+  var SUCCESS_HINTS = ['签到成功', '获得', '流量', 'success'];
 
-if (arg) {
-  if (Array.isArray(arg)) {
-    account = arg[0] || '';
-    silent = arg[1] === '#' || arg[1] === 'true' || arg[1] === true;
-  } else if (typeof arg === 'object') {
-    account = arg.account || '';
-    silent = arg.silent === '#' || arg.silent === 'true' || arg.silent === true;
-  } else if (typeof arg === 'string') {
-    const trimmedArg = arg.trim();
-    
-    if (trimmedArg.includes('#')) {
-      silent = true;
-    }
+  function log(s) {
+    if (typeof console !== 'undefined' && console.log) console.log('[ikuuu] ' + s);
+  }
 
-    if (trimmedArg.startsWith('[')) {
-      try {
-        const arr = JSON.parse(trimmedArg);
-        account = arr[0] || '';
-      } catch (e) {
-        console.log(`❌ JSON 解析失败: ${e.message}`);
+  function notify(title, body) {
+    try {
+      if (typeof $notification !== 'undefined' && $notification && $notification.post) {
+        $notification.post(title, '', body);
+      } else if (typeof $notify !== 'undefined') {
+        $notify(title, '', body);
       }
-    } else {
-      const cleanArg = trimmedArg.replace('#', '').trim();
-      const parts = cleanArg.split(' ');
-      account = parts[0] || '';
-    }
+    } catch (e) {}
   }
-}
 
-function notifyAndLog(title, subtitle, message, isError = false) {
-  console.log(`\n========= 🔔 通知与日志 =========`);
-  console.log(`[标题] ${title}`);
-  console.log(`[副标] ${subtitle}`);
-  console.log(`[内容] \n${message}`);
-  console.log(`=================================\n`);
-  
-  if (!silent || isError) {
-    $notification.post(title, subtitle, message);
+  function readStore(k) {
+    try { return $persistentStore.read(k) || ''; } catch (e) { return ''; }
   }
-}
+  function writeStore(v, k) {
+    try { $persistentStore.write(v, k); } catch (e) {}
+  }
 
-if (!account || !account.includes(':')) {
-  notifyAndLog('ikuuu 签到失败', '', '参数格式错误，请填写 邮箱:密码', true);
-  $done();
-} else {
-  const separatorIndex = account.indexOf(':');
-  const email = account.substring(0, separatorIndex);
-  const pwd = account.substring(separatorIndex + 1);
-  
-  const url = `http://ikuuu.iosxx.cn/?ikuuu=${email}*${pwd}`;
+  function hostFromUrl(url) {
+    var m = String(url || '').match(/^https?:\/\/([^\/:?#]+)/i);
+    return m ? m[1] : '';
+  }
 
-  console.log(`🚀 开始签到，正在请求接口...`);
-  console.log(`💡 当前运行模式: ${silent ? '🤫 静默运行 (成功不弹窗，失败强制弹窗)' : '🔔 全通知运行'}`);
+  function cookieValue(cookie, name) {
+    var re = new RegExp('(?:^|;\\s*)' + name + '=([^;]*)', 'i');
+    var m = String(cookie || '').match(re);
+    return m ? decodeURIComponent(m[1]) : '';
+  }
 
-  const requestOptions = {
-    url: url,
-    timeout: 180,
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.2 Mobile/15E148 Safari/604.1'
+  function cleanArg(s) {
+    return String(s === undefined || s === null ? '' : s)
+      .replace(/^\[/, '').replace(/\]$/, '')
+      .replace(/^["']|["']$/g, '').trim();
+  }
+
+  function parseArgs() {
+    var raw = (typeof $argument !== 'undefined') ? $argument : '';
+    var arr = [];
+    if (Array.isArray(raw)) arr = raw;
+    else if (raw && typeof raw === 'object') arr = [raw.cookie || raw.Cookie || '', raw.domain || raw.Domain || ''];
+    else {
+      var s = String(raw).trim();
+      if (s.charAt(0) === '[') {
+        try { arr = JSON.parse(s); } catch (e) { arr = [s]; }
+      } else {
+        arr = [s];
+      }
     }
-  };
+    return {
+      cookie: cleanArg(arr[0]),
+      domain: cleanArg(arr[1])
+    };
+  }
 
-  $httpClient.get(requestOptions, (error, response, data) => {
-    if (error) {
-      notifyAndLog('ikuuu 签到失败', `📧 ${email}`, `网络错误: ${error}`, true);
-      $done();
+  function normalizeDomain(d) {
+    d = cleanArg(d).replace(/\/+$/, '');
+    if (!d) return '';
+    if (!/^https?:\/\//i.test(d)) d = 'https://' + d;
+    return d;
+  }
+
+  function httpPost(url, headers) {
+    return new Promise(function (resolve) {
+      var req = { url: url, headers: headers, timeout: 30 };
+      function cb(error, response, data) {
+        if (error) return resolve({ error: String(error) });
+        resolve({ status: response && response.status, headers: response && response.headers || {}, data: String(data || '') });
+      }
+      if ($httpClient && $httpClient.post) $httpClient.post(req, cb);
+      else resolve({ error: '当前环境不支持 $httpClient.post' });
+    });
+  }
+
+  /* ============ 抓包模式：保存浏览器登录态 Cookie ============ */
+  function captureMode() {
+    var headers = ($request && $request.headers) || {};
+    var cookie = headers.Cookie || headers.cookie || '';
+    if (!cookie || cookie.indexOf('uid=') === -1 || cookie.indexOf('key=') === -1) {
+      log('请求未包含 ikuuu 登录态 Cookie（需 uid 与 key），忽略');
+      return;
+    }
+    var domain = hostFromUrl($request.url);
+    if (!domain || domain.indexOf('ikuuu') === -1) return;
+
+    var email = cookieValue(cookie, 'email');
+    var expireIn = cookieValue(cookie, 'expire_in');
+    var expireText = '';
+    if (expireIn && /^\d+$/.test(expireIn)) {
+      var d = new Date(Number(expireIn) * 1000);
+      if (!isNaN(d.getTime())) expireText = d.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+    }
+
+    var saved = null;
+    try { saved = JSON.parse(readStore(STORE_KEY)); } catch (e) {}
+    if (saved && saved.cookie === cookie && saved.domain === domain) {
+      log('Cookie 与上次抓取相同，不重复通知');
+      return;
+    }
+    writeStore(JSON.stringify({ domain: domain, cookie: cookie, email: email, expireIn: expireIn }), STORE_KEY);
+
+    var body = '域名: ' + domain + '\n' +
+               (email ? '账号: ' + email + '\n' : '') +
+               (expireText ? '过期: ' + expireText + '\n' : '') +
+               'Cookie: ' + cookie + '\n\n已保存，可关闭「抓取Cookie开关」';
+    notify('🔑 ikuuu Cookie 已获取', body);
+    log('已保存登录态 Cookie: ' + domain + (email ? ' / ' + email : ''));
+  }
+
+  /* ============ 定时模式：POST /user/checkin ============ */
+  function classify(data, msg) {
+    var i;
+    for (i = 0; i < ALREADY_HINTS.length; i++) {
+      if (msg.indexOf(ALREADY_HINTS[i]) !== -1) return 'already';
+    }
+    var code = data.ret !== undefined ? data.ret : data.code;
+    if (code === 1 || code === 200 || code === '1' || code === '200') return 'success';
+    for (i = 0; i < SUCCESS_HINTS.length; i++) {
+      if (msg.indexOf(SUCCESS_HINTS[i]) !== -1) return 'success';
+    }
+    return 'failure';
+  }
+
+  async function checkOne(domain, cookie, label) {
+    var base = normalizeDomain(domain) || DEFAULT_DOMAIN;
+    var headers = {
+      'Cookie': cookie,
+      'User-Agent': UA,
+      'Accept': 'application/json, text/plain, */*',
+      'X-Requested-With': 'XMLHttpRequest',
+      'Origin': base,
+      'Referer': base + '/user'
+    };
+    var r = await httpPost(base + '/user/checkin', headers);
+    var tag = label || cookieValue(cookie, 'email') || base;
+    if (r.error) return '❌ ' + tag + '：网络错误 ' + r.error;
+
+    if (r.status === 301 || r.status === 302 || r.status === 303 || r.status === 307 ||
+        (r.headers && r.headers.Location && String(r.headers.Location).indexOf('/auth/login') !== -1)) {
+      return '❌ ' + tag + '：Cookie 已失效，请重新登录抓取';
+    }
+
+    var raw = r.data || '';
+    var data = null;
+    try { data = JSON.parse(raw); } catch (e) {}
+    if (!data || typeof data !== 'object') {
+      if (raw.indexOf('最新域名') !== -1 || raw.indexOf('域名发布页') !== -1) {
+        return '❌ ' + tag + '：' + base + ' 是域名发布页，请在「面板域名」填最新面板地址';
+      }
+      return '❌ ' + tag + '：签到接口返回非 JSON（HTTP ' + r.status + '），Cookie 可能已失效';
+    }
+
+    var msg = data.msg || JSON.stringify(data).slice(0, 200);
+    var st = classify(data, msg);
+    if (st === 'already') return '✅ ' + tag + '：今天已签到（' + msg + '）';
+    if (st === 'success') return '✅ ' + tag + '：' + msg;
+    return '❌ ' + tag + '：签到失败（' + msg + '）';
+  }
+
+  async function queryMode() {
+    var args = parseArgs();
+    var saved = null;
+    try { saved = JSON.parse(readStore(STORE_KEY)); } catch (e) {}
+
+    var manual = args.cookie.replace(/^\[|\]$/g, '').trim();
+    var cookies = [];
+    if (manual) {
+      cookies = manual.split(/\|\||&&/).map(function (x) { return x.trim(); }).filter(Boolean);
+    } else if (saved && saved.cookie) {
+      cookies = [saved.cookie];
+    }
+
+    if (!cookies.length) {
+      var hint = '未找到 ikuuu 登录态 Cookie。请浏览器登录 ikuuu 面板后，把完整 Cookie 填进「手动Cookie」参数，或在 Loon 中抓包一次。';
+      log('⚠️ ' + hint);
+      notify('🛩 ikuuu 签到', hint);
       return;
     }
 
-    const cleanData = data.replace(/\r/g, '');
-    
-    // 核心修复：兼容新版的日志格式（兼容“流量:”和“剩余流量:”）
-    const resultMatch = cleanData.match(/(?:结果[:：]|🎯\s*结果[:：])\s*(.+)/);
-    const trafficMatch = cleanData.match(/(?:剩余流量[:：]|流量[:：]|📊\s*剩余流量[:：]|📊\s*流量[:：])\s*(.+)/);
-
-    const resultLine = resultMatch ? resultMatch[1].trim() : '';
-    const trafficLine = trafficMatch ? trafficMatch[1].trim() : '';
-
-    if (!resultLine) {
-      const snippet = cleanData.substring(0, 200);
-      notifyAndLog('ikuuu 签到失败', `📧 ${email}`, `解析失败，原始返回片段:\n${snippet}`, true);
-      $done();
-      return;
+    var domain = args.domain || (saved && saved.domain) || DEFAULT_DOMAIN;
+    log('开始签到，共 ' + cookies.length + ' 个账号，面板 ' + normalizeDomain(domain));
+    var lines = [];
+    for (var i = 0; i < cookies.length; i++) {
+      lines.push(await checkOne(domain, cookies[i], cookies.length > 1 ? '账号' + (i + 1) : ''));
     }
+    var title = lines.some(function (l) { return l.indexOf('❌') === 0; }) ? '🛩 ikuuu 签到异常' : '🛩 ikuuu 签到';
+    var body = lines.join('\n');
+    log(body);
+    notify(title, body);
+  }
 
-    const isFailedResult = /失败|错误|异常|未找到|过期|频繁/.test(resultLine);
-    const title = isFailedResult ? 'ikuuu 签到失败' : 'ikuuu 签到通知';
-    
-    notifyAndLog(
-      title,
-      `📧 ${email}`,
-      `🎯 ${resultLine}\n📊 剩余流量: ${trafficLine || '未知'}`,
-      isFailedResult
-    );
-
-    $done();
-  });
-}
+  (async function () {
+    try {
+      if (typeof $request !== 'undefined' && $request && $request.url) captureMode();
+      else await queryMode();
+    } catch (e) {
+      log('异常: ' + (e && e.message ? e.message : e));
+      notify('🛩 ikuuu 签到异常', String(e && e.message ? e.message : e));
+    } finally {
+      if (typeof $done !== 'undefined') $done({});
+    }
+  })();
+})();
