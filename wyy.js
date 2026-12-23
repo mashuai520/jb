@@ -11,7 +11,7 @@
  * 纯原生 JS 实现 MD5 + AES-128-ECB（eapi 签名），无任何第三方依赖。
  */
 
-(function () {
+(async function () {
   'use strict';
 
   var STORE_MUSIC_U = 'WYY_MUSIC_U_LAST';
@@ -26,8 +26,8 @@
   function notify(title, subtitle, body) {
     console.log(title + '\n' + subtitle + '\n' + body);
     try {
-      if (typeof $notify !== 'undefined') $notify(title, subtitle, body);
-      else if (typeof $notification !== 'undefined') $notification.post(title, subtitle, body);
+      if (typeof $notification !== 'undefined' && $notification && $notification.post) $notification.post(title, subtitle, body);
+      else if (typeof $notify !== 'undefined') $notify(title, subtitle, body);
     } catch (e) {}
   }
   function readStore(key) {
@@ -237,6 +237,15 @@
     }
   }
 
+  function eapiAsync(uriApi, obj, cookie) {
+    return new Promise(function (resolve) {
+      eapiPost(uriApi, obj, cookie, function (err, j) {
+        if (err) resolve({ __err: String(err && err.message ? err.message : err) });
+        else resolve(j || {});
+      });
+    });
+  }
+
   /* ==================== 收益解析 ==================== */
 
   function pad(n) { return n < 10 ? '0' + n : String(n); }
@@ -341,16 +350,17 @@
 
   /* ==================== 模式 2：09:30 定时查询 ==================== */
 
-  function queryMode() {
+  async function queryMode() {
     var cookie = readStore(STORE_FULL_CK);
+    var from = '持久化完整 Cookie';
     if (!cookie) {
       var u = readStore(STORE_MUSIC_U);
-      if (u) cookie = u.indexOf('MUSIC_U=') === 0 ? u : 'MUSIC_U=' + u;
+      if (u) { cookie = u.indexOf('MUSIC_U=') === 0 ? u : 'MUSIC_U=' + u; from = '持久化 MUSIC_U'; }
     }
     var arg = (typeof $argument !== 'undefined' && $argument) ? String($argument).trim() : '';
     // Loon 的 argument=[{...}] 会带方括号/引号，清理后再判断是否手填了 Cookie
     arg = arg.replace(/^\[/, '').replace(/\]$/, '').replace(/^["']|["']$/g, '').trim();
-    if (arg && arg.indexOf('MUSIC_U=') !== -1) cookie = arg;
+    if (arg && arg.indexOf('MUSIC_U=') !== -1) { cookie = arg; from = '手动参数 Cookie'; }
 
     if (!cookie || cookie.indexOf('MUSIC_U=') === -1) {
       var msg = '未找到已保存的 MUSIC_U Cookie，请先打开网易云 App 触发抓包。';
@@ -358,58 +368,43 @@
       notify('🎵 网易云查询', '', msg);
       return;
     }
+    log('开始查询今日收益（来源：' + from + '，长度 ' + cookie.length + '）');
 
     var tp = todayParts();
     var result = { yunbeiToday: null, yunbeiTotal: null, growthToday: null, growthTotal: null,
                    growthTodayFromBasic: false, badCookie: false };
-    var pending = 4;
-    function done() {
-      pending--;
-      if (pending > 0) return;
-      var ybToday = result.yunbeiToday === null ? '--' : '+' + result.yunbeiToday;
-      var ybTotal = result.yunbeiTotal === null ? '--' : String(result.yunbeiTotal);
-      var grToday = result.growthToday === null ? '--' : String(result.growthToday);
-      var grTotal = result.growthTotal === null ? '--' : String(result.growthTotal);
-      var line = '[今日收益] 云贝 ' + ybToday + ' / ' + ybTotal + ' | 成长值 ' + grToday + ' / ' + grTotal;
-      if (result.badCookie) line += '\n⚠️ Cookie 已失效，请重新抓包';
-      log(line);
-      notify('🎵 网易云查询', '', line);
-    }
+    var j;
 
     // 1) 云贝余额：/api/yunbei/balance 返回 data.balance（字符串，如 "7454.00"）
-    eapiPost('/api/yunbei/balance', {}, cookie, function (err, j) {
-      if (!err && j && j.code === 200 && j.data && j.data.balance !== undefined) result.yunbeiTotal = toNum(j.data.balance);
-      else if (j && (j.code === 2001 || j.code === 301)) result.badCookie = true;
-      done();
-    });
+    j = await eapiAsync('/api/yunbei/balance', {}, cookie);
+    if (!j.__err && j.code === 200 && j.data && j.data.balance !== undefined) result.yunbeiTotal = toNum(j.data.balance);
+    else if (j.code === 2001 || j.code === 301) result.badCookie = true;
+
     // 2) 云贝今日流水（按今日收入求和，口径同 ncmm）
-    eapiPost('/api/new/yunbei/point/receipt', { limit: 200, offset: 0 }, cookie, function (err, j) {
-      if (!err && j && j.code === 200) {
-        var s = sumTodayIncome(j, tp);
-        result.yunbeiToday = s.total;
-      } else if (j && j.code === 2001) result.badCookie = true;
-      done();
-    });
+    j = await eapiAsync('/api/new/yunbei/point/receipt', { limit: 200, offset: 0 }, cookie);
+    if (!j.__err && j.code === 200) result.yunbeiToday = sumTodayIncome(j, tp).total;
+    else if (j.code === 2001) result.badCookie = true;
+
     // 3) 成长值累计 + 今日（官方口径 userLevel.extJson.todayScore，同 ncmm）
-    eapiPost('/api/vipnewcenter/app/level/growhpoint/basic', {}, cookie, function (err, j) {
-      if (!err && j && j.code === 200 && j.data && j.data.userLevel) {
-        var ul = j.data.userLevel;
-        if (ul.userId === 0) result.badCookie = true;
-        else {
-          result.growthTotal = toNum(ul.growthPoint);
-          var ext = null;
-          try { ext = typeof ul.extJson === 'string' ? JSON.parse(ul.extJson) : ul.extJson; } catch (e) {}
-          if (ext && ext.todayScore !== undefined && ext.todayScore !== null) {
-            result.growthToday = toNum(ext.todayScore);
-            result.growthTodayFromBasic = true;
-          }
+    j = await eapiAsync('/api/vipnewcenter/app/level/growhpoint/basic', {}, cookie);
+    if (!j.__err && j.code === 200 && j.data && j.data.userLevel) {
+      var ul = j.data.userLevel;
+      if (ul.userId === 0) result.badCookie = true;
+      else {
+        result.growthTotal = toNum(ul.growthPoint);
+        var ext = null;
+        try { ext = typeof ul.extJson === 'string' ? JSON.parse(ul.extJson) : ul.extJson; } catch (e) {}
+        if (ext && ext.todayScore !== undefined && ext.todayScore !== null) {
+          result.growthToday = toNum(ext.todayScore);
+          result.growthTodayFromBasic = true;
         }
-      } else if (j && (j.code === 2001 || j.code === 301)) result.badCookie = true;
-      done();
-    });
+      }
+    } else if (j.code === 2001 || j.code === 301) result.badCookie = true;
+
     // 4) 成长值今日明细（非黑胶 VIP 可能返回 301，不据此判断 Cookie 失效）
-    eapiPost('/api/vipnewcenter/app/level/growth/details', {}, cookie, function (err, j) {
-      if (!err && j && j.code === 200) {
+    if (!result.growthTodayFromBasic) {
+      j = await eapiAsync('/api/vipnewcenter/app/level/growth/details', {}, cookie);
+      if (!j.__err && j.code === 200) {
         var rows = toArray(j.data !== undefined ? j.data : j);
         var total = 0, hit = 0;
         for (var i = 0; i < rows.length; i++) {
@@ -419,24 +414,29 @@
           var v = toNum(pick(r, ['growthPoint', 'growth', 'point', 'value', 'score', 'amount']));
           if (v > 0) { total += v; hit++; }
         }
-        if (!result.growthTodayFromBasic) {
-          if (hit > 0) result.growthToday = total;
-          else if (j.data && j.data.todayPoint !== undefined) result.growthToday = toNum(j.data.todayPoint);
-        }
+        if (hit > 0) result.growthToday = total;
+        else if (j.data && j.data.todayPoint !== undefined) result.growthToday = toNum(j.data.todayPoint);
       }
-      done();
-    });
+    }
+
+    var ybToday = result.yunbeiToday === null ? '--' : '+' + result.yunbeiToday;
+    var ybTotal = result.yunbeiTotal === null ? '--' : String(result.yunbeiTotal);
+    var grToday = result.growthToday === null ? '--' : String(result.growthToday);
+    var grTotal = result.growthTotal === null ? '--' : String(result.growthTotal);
+    var line = '[今日收益] 云贝 ' + ybToday + ' / ' + ybTotal + ' | 成长值 ' + grToday + ' / ' + grTotal;
+    if (result.badCookie) line += '\n⚠️ Cookie 已失效，请重新抓包';
+    log(line);
+    notify('🎵 网易云查询', '', line);
   }
 
   /* ==================== 入口 ==================== */
 
   try {
     if (typeof $request !== 'undefined' && $request && $request.url) captureMode();
-    else queryMode();
+    else await queryMode();
   } catch (e) {
     log('异常: ' + (e && e.message ? e.message : e));
   }
-
   if (typeof $done !== 'undefined') {
     $done({});
   }
