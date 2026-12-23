@@ -9,6 +9,7 @@
 
   var STORE_KEY = 'ikuuu_cookie';
   var DEFAULT_DOMAIN = 'https://ikuuu.top';
+  var FALLBACK_DOMAINS = ['https://ikuuu.pw', 'https://ikuuu.top'];
   var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
   var ALREADY_HINTS = ['已经签到', '已签到', '签到过了', '已打卡', 'already'];
   var SUCCESS_HINTS = ['签到成功', '获得', '流量', 'success'];
@@ -66,7 +67,8 @@
     }
     return {
       cookie: cleanArg(arr[0]),
-      domain: cleanArg(arr[1])
+      domain: cleanArg(arr[1]),
+      node: cleanArg(arr[2])
     };
   }
 
@@ -77,9 +79,11 @@
     return d;
   }
 
-  function httpPost(url, headers) {
+  function httpPost(url, headers, node) {
     return new Promise(function (resolve) {
-      var req = { url: url, headers: headers, timeout: 30 };
+      // Loon $httpClient.timeout 单位为毫秒（脚本默认 2000ms，cron 行 timeout=60s）
+      var req = { url: url, headers: headers, timeout: 15000 };
+      if (node) req.node = node;
       function cb(error, response, data) {
         if (error) return resolve({ error: String(error) });
         resolve({ status: response && response.status, headers: response && response.headers || {}, data: String(data || '') });
@@ -119,9 +123,11 @@
     var body = '域名: ' + domain + '\n' +
                (email ? '账号: ' + email + '\n' : '') +
                (expireText ? '过期: ' + expireText + '\n' : '') +
-               'Cookie: ' + cookie + '\n\n已保存，可关闭「抓取Cookie开关」';
+               '完整 Cookie 已保存，签到时自动使用（通知可能被系统截断，请勿从通知复制）\n' +
+               '可关闭「抓取Cookie开关」';
     notify('🔑 ikuuu Cookie 已获取', body);
     log('已保存登录态 Cookie: ' + domain + (email ? ' / ' + email : ''));
+    log('完整 Cookie: ' + cookie);
   }
 
   /* ============ 定时模式：POST /user/checkin ============ */
@@ -138,40 +144,49 @@
     return 'failure';
   }
 
-  async function checkOne(domain, cookie, label) {
-    var base = normalizeDomain(domain) || DEFAULT_DOMAIN;
-    var headers = {
-      'Cookie': cookie,
-      'User-Agent': UA,
-      'Accept': 'application/json, text/plain, */*',
-      'X-Requested-With': 'XMLHttpRequest',
-      'Origin': base,
-      'Referer': base + '/user'
-    };
-    var r = await httpPost(base + '/user/checkin', headers);
-    var tag = label || cookieValue(cookie, 'email') || base;
-    if (r.error) return '❌ ' + tag + '：网络错误 ' + r.error;
-
-    if (r.status === 301 || r.status === 302 || r.status === 303 || r.status === 307 ||
-        (r.headers && r.headers.Location && String(r.headers.Location).indexOf('/auth/login') !== -1)) {
-      return '❌ ' + tag + '：Cookie 已失效，请重新登录抓取';
+  async function checkOne(domain, cookie, label, node) {
+    var tag = label || cookieValue(cookie, 'email') || normalizeDomain(domain);
+    var bases = [normalizeDomain(domain) || DEFAULT_DOMAIN];
+    for (var k = 0; k < FALLBACK_DOMAINS.length; k++) {
+      if (bases.indexOf(FALLBACK_DOMAINS[k]) === -1) bases.push(FALLBACK_DOMAINS[k]);
     }
+    var lastErr = '';
+    for (var i = 0; i < bases.length; i++) {
+      var base = bases[i];
+      var headers = {
+        'Cookie': cookie,
+        'User-Agent': UA,
+        'Accept': 'application/json, text/plain, */*',
+        'X-Requested-With': 'XMLHttpRequest',
+        'Origin': base,
+        'Referer': base + '/user'
+      };
+      log('请求 ' + base + '/user/checkin' + (node ? '（节点 ' + node + '）' : ''));
+      var r = await httpPost(base + '/user/checkin', headers, node);
+      if (r.error) { lastErr = r.error; continue; }
 
-    var raw = r.data || '';
-    var data = null;
-    try { data = JSON.parse(raw); } catch (e) {}
-    if (!data || typeof data !== 'object') {
-      if (raw.indexOf('最新域名') !== -1 || raw.indexOf('域名发布页') !== -1) {
-        return '❌ ' + tag + '：' + base + ' 是域名发布页，请在「面板域名」填最新面板地址';
+      if (r.status === 301 || r.status === 302 || r.status === 303 || r.status === 307 ||
+          (r.headers && r.headers.Location && String(r.headers.Location).indexOf('/auth/login') !== -1)) {
+        return '❌ ' + tag + '：Cookie 已失效，请重新登录抓取';
       }
-      return '❌ ' + tag + '：签到接口返回非 JSON（HTTP ' + r.status + '），Cookie 可能已失效';
-    }
 
-    var msg = data.msg || JSON.stringify(data).slice(0, 200);
-    var st = classify(data, msg);
-    if (st === 'already') return '✅ ' + tag + '：今天已签到（' + msg + '）';
-    if (st === 'success') return '✅ ' + tag + '：' + msg;
-    return '❌ ' + tag + '：签到失败（' + msg + '）';
+      var raw = r.data || '';
+      var data = null;
+      try { data = JSON.parse(raw); } catch (e) {}
+      if (!data || typeof data !== 'object') {
+        if (raw.indexOf('最新域名') !== -1 || raw.indexOf('域名发布页') !== -1) {
+          return '❌ ' + tag + '：' + base + ' 是域名发布页，请在「面板域名」填最新面板地址';
+        }
+        return '❌ ' + tag + '：签到接口返回非 JSON（HTTP ' + r.status + '），Cookie 可能已失效';
+      }
+
+      var msg = data.msg || JSON.stringify(data).slice(0, 200);
+      var st = classify(data, msg);
+      if (st === 'already') return '✅ ' + tag + '：今天已签到（' + msg + '）';
+      if (st === 'success') return '✅ ' + tag + '：' + msg;
+      return '❌ ' + tag + '：签到失败（' + msg + '）';
+    }
+    return '❌ ' + tag + '：网络错误 ' + lastErr + '（若直连不通，请在「代理节点」填 Loon 策略组名）';
   }
 
   async function queryMode() {
@@ -180,6 +195,7 @@
     try { saved = JSON.parse(readStore(STORE_KEY)); } catch (e) {}
 
     var manual = args.cookie.replace(/^\[|\]$/g, '').trim();
+    if (manual.indexOf('=') === -1) manual = '';
     var cookies = [];
     if (manual) {
       cookies = manual.split(/\|\||&&/).map(function (x) { return x.trim(); }).filter(Boolean);
@@ -198,7 +214,7 @@
     log('开始签到，共 ' + cookies.length + ' 个账号，面板 ' + normalizeDomain(domain));
     var lines = [];
     for (var i = 0; i < cookies.length; i++) {
-      lines.push(await checkOne(domain, cookies[i], cookies.length > 1 ? '账号' + (i + 1) : ''));
+      lines.push(await checkOne(domain, cookies[i], cookies.length > 1 ? '账号' + (i + 1) : '', args.node));
     }
     var title = lines.some(function (l) { return l.indexOf('❌') === 0; }) ? '🛩 ikuuu 签到异常' : '🛩 ikuuu 签到';
     var body = lines.join('\n');
