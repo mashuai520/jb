@@ -149,7 +149,7 @@
       try { data = JSON.parse(raw); } catch (e) {}
       if (!data || typeof data !== 'object') {
         if (raw.indexOf('最新域名') !== -1 || raw.indexOf('域名发布页') !== -1) {
-          return '❌ ' + tag + '：' + base + ' 是域名发布页，请在「面板域名」填最新面板地址';
+          return '❌ ' + tag + '：' + base + ' 是域名发布页，请登录 ikuuu 最新面板以重新抓取 Cookie';
         }
         return '❌ ' + tag + '：签到接口返回非 JSON（HTTP ' + r.status + '），Cookie 可能已失效';
       }
