@@ -46,51 +46,18 @@
     return m ? decodeURIComponent(m[1]) : '';
   }
 
-  function cleanArg(s) {
-    return String(s === undefined || s === null ? '' : s)
-      .replace(/^\[/, '').replace(/\]$/, '')
-      .replace(/^["']|["']$/g, '').trim();
-  }
-
-  function parseArgs() {
-    var raw = (typeof $argument !== 'undefined') ? $argument : '';
-    var arr = [];
-    if (Array.isArray(raw)) arr = raw;
-    else if (raw && typeof raw === 'object') {
-      arr = [
-        raw.cookie || raw.Cookie || raw['手动Cookie'] || '',
-        raw.domain || raw.Domain || raw['面板域名'] || '',
-        raw.node || raw.Node || raw['代理节点'] || ''
-      ];
-    } else {
-      var s = String(raw).trim();
-      if (s.charAt(0) === '[') {
-        try { arr = JSON.parse(s); } catch (e) { arr = s.replace(/^\[|\]$/g, '').split(','); }
-      } else {
-        arr = [s];
-      }
-    }
-    if (!Array.isArray(arr)) arr = [arr];
-    return {
-      cookie: cleanArg(arr[0]),
-      domain: cleanArg(arr[1]),
-      node: cleanArg(arr[2])
-    };
-  }
-
   function normalizeDomain(d) {
-    d = cleanArg(d).replace(/\/+$/, '');
+    d = String(d === undefined || d === null ? '' : d).replace(/\/+$/, '').trim();
     if (!d) return '';
     if (!/^https?:\/\//i.test(d)) d = 'https://' + d;
     return d;
   }
 
-  function httpPost(url, headers, node) {
+  function httpPost(url, headers) {
     return new Promise(function (resolve) {
       // Loon $httpClient.timeout 单位为毫秒（脚本默认 2000ms，cron 行 timeout=60s）
       // insecure: true 允许不受信任的 TLS 证书，规避 MITM / 直连劫持导致的 certificate verify failed
       var req = { url: url, headers: headers, timeout: 15000, insecure: true };
-      if (node) req.node = node;
       function cb(error, response, data) {
         if (error) return resolve({ error: String(error) });
         resolve({ status: response && response.status, headers: response && response.headers || {}, data: String(data || '') });
@@ -151,7 +118,7 @@
     return 'failure';
   }
 
-  async function checkOne(domain, cookie, label, node) {
+  async function checkOne(domain, cookie, label) {
     var tag = label || cookieValue(cookie, 'email') || normalizeDomain(domain);
     var bases = [normalizeDomain(domain) || DEFAULT_DOMAIN];
     for (var k = 0; k < FALLBACK_DOMAINS.length; k++) {
@@ -168,8 +135,8 @@
         'Origin': base,
         'Referer': base + '/user'
       };
-      log('请求 ' + base + '/user/checkin' + (node ? '（节点 ' + node + '）' : ''));
-      var r = await httpPost(base + '/user/checkin', headers, node);
+      log('请求 ' + base + '/user/checkin');
+      var r = await httpPost(base + '/user/checkin', headers);
       if (r.error) { lastErr = r.error; continue; }
 
       if (r.status === 301 || r.status === 302 || r.status === 303 || r.status === 307 ||
@@ -194,37 +161,29 @@
       return '❌ ' + tag + '：签到失败（' + msg + '）';
     }
     var hint = /certificate|SSL|TLSError/i.test(lastErr)
-      ? '（TLS 证书校验失败：请确认已安装并信任 Loon MITM 证书，或在「代理节点」填 Loon 策略组名走代理）'
-      : '（若直连不通，请在「代理节点」填 Loon 策略组名）';
+      ? '（TLS 证书校验失败：请确认已安装并信任 Loon MITM 证书）'
+      : '（请检查网络与 Loon 运行模式）';
     return '❌ ' + tag + '：网络错误 ' + lastErr + hint;
   }
 
   async function queryMode() {
-    var args = parseArgs();
+    // 手动点击与定时执行共用同一逻辑：只读取抓包自动保存的 Cookie
     var saved = null;
     try { saved = JSON.parse(readStore(STORE_KEY)); } catch (e) {}
-
-    var manual = args.cookie.replace(/^\[|\]$/g, '').trim();
-    if (manual.indexOf('=') === -1) manual = '';
-    var cookies = [];
-    if (manual) {
-      cookies = manual.split(/\|\||&&/).map(function (x) { return x.trim(); }).filter(Boolean);
-    } else if (saved && saved.cookie) {
-      cookies = [saved.cookie];
-    }
+    var cookies = (saved && saved.cookie) ? [saved.cookie] : [];
 
     if (!cookies.length) {
-      var hint = '未找到 ikuuu 登录态 Cookie。请浏览器登录 ikuuu 面板后，把完整 Cookie 填进「手动Cookie」参数，或在 Loon 中抓包一次。';
+      var hint = '未找到 ikuuu 登录态 Cookie。请保持「抓取Cookie开关」开启，用浏览器登录并访问 ikuuu 面板一次，抓到 Cookie 后即可自动签到。';
       log('⚠️ ' + hint);
       notify('🛩 ikuuu 签到', hint);
       return;
     }
 
-    var domain = args.domain || (saved && saved.domain) || DEFAULT_DOMAIN;
+    var domain = (saved && saved.domain) || DEFAULT_DOMAIN;
     log('开始签到，共 ' + cookies.length + ' 个账号，面板 ' + normalizeDomain(domain));
     var lines = [];
     for (var i = 0; i < cookies.length; i++) {
-      lines.push(await checkOne(domain, cookies[i], cookies.length > 1 ? '账号' + (i + 1) : '', args.node));
+      lines.push(await checkOne(domain, cookies[i], ''));
     }
     var title = lines.some(function (l) { return l.indexOf('❌') === 0; }) ? '🛩 ikuuu 签到异常' : '🛩 ikuuu 签到';
     var body = lines.join('\n');
