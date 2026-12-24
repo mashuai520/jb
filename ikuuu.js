@@ -56,15 +56,21 @@
     var raw = (typeof $argument !== 'undefined') ? $argument : '';
     var arr = [];
     if (Array.isArray(raw)) arr = raw;
-    else if (raw && typeof raw === 'object') arr = [raw.cookie || raw.Cookie || '', raw.domain || raw.Domain || ''];
-    else {
+    else if (raw && typeof raw === 'object') {
+      arr = [
+        raw.cookie || raw.Cookie || raw['手动Cookie'] || '',
+        raw.domain || raw.Domain || raw['面板域名'] || '',
+        raw.node || raw.Node || raw['代理节点'] || ''
+      ];
+    } else {
       var s = String(raw).trim();
       if (s.charAt(0) === '[') {
-        try { arr = JSON.parse(s); } catch (e) { arr = [s]; }
+        try { arr = JSON.parse(s); } catch (e) { arr = s.replace(/^\[|\]$/g, '').split(','); }
       } else {
         arr = [s];
       }
     }
+    if (!Array.isArray(arr)) arr = [arr];
     return {
       cookie: cleanArg(arr[0]),
       domain: cleanArg(arr[1]),
@@ -82,7 +88,8 @@
   function httpPost(url, headers, node) {
     return new Promise(function (resolve) {
       // Loon $httpClient.timeout 单位为毫秒（脚本默认 2000ms，cron 行 timeout=60s）
-      var req = { url: url, headers: headers, timeout: 15000 };
+      // insecure: true 允许不受信任的 TLS 证书，规避 MITM / 直连劫持导致的 certificate verify failed
+      var req = { url: url, headers: headers, timeout: 15000, insecure: true };
       if (node) req.node = node;
       function cb(error, response, data) {
         if (error) return resolve({ error: String(error) });
@@ -186,7 +193,10 @@
       if (st === 'success') return '✅ ' + tag + '：' + msg;
       return '❌ ' + tag + '：签到失败（' + msg + '）';
     }
-    return '❌ ' + tag + '：网络错误 ' + lastErr + '（若直连不通，请在「代理节点」填 Loon 策略组名）';
+    var hint = /certificate|SSL|TLSError/i.test(lastErr)
+      ? '（TLS 证书校验失败：请确认已安装并信任 Loon MITM 证书，或在「代理节点」填 Loon 策略组名走代理）'
+      : '（若直连不通，请在「代理节点」填 Loon 策略组名）';
+    return '❌ ' + tag + '：网络错误 ' + lastErr + hint;
   }
 
   async function queryMode() {
