@@ -13,6 +13,8 @@
   var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
   var ALREADY_HINTS = ['已经签到', '已签到', '签到过了', '已打卡', 'already'];
   var SUCCESS_HINTS = ['签到成功', '获得', '流量', 'success'];
+  // cron 在后台/锁屏触发时网络或隧道可能尚未就绪，多次延迟重试可显著提高成功率
+  var RETRY_DELAYS = [0, 2000, 5000];
 
   function log(s) {
     if (typeof console !== 'undefined' && console.log) console.log('[ikuuu] ' + s);
@@ -53,11 +55,23 @@
     return d;
   }
 
-  function httpPost(url, headers) {
+  function sleep(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  function httpPost(url, headers, node) {
     return new Promise(function (resolve) {
-      // Loon $httpClient.timeout 单位为毫秒（脚本默认 2000ms，cron 行 timeout=60s）
-      // insecure: true 允许不受信任的 TLS 证书，规避 MITM / 直连劫持导致的 certificate verify failed
-      var req = { url: url, headers: headers, timeout: 15000, insecure: true };
+      // Loon $httpClient.timeout 单位为毫秒（脚本默认 5000ms，cron 行 timeout=150s）
+      // insecure: true 允许不受信任的 TLS 证书；关闭 auto-cookie / auto-redirect 避免干扰自定义 Cookie 与 302 判断
+      var req = {
+        url: url,
+        headers: headers,
+        timeout: 10000,
+        insecure: true,
+        'auto-redirect': false,
+        'auto-cookie': false
+      };
+      if (node) req.node = node;
       function cb(error, response, data) {
         if (error) return resolve({ error: String(error) });
         resolve({ status: response && response.status, headers: response && response.headers || {}, data: String(data || '') });
@@ -65,6 +79,16 @@
       if ($httpClient && $httpClient.post) $httpClient.post(req, cb);
       else resolve({ error: '当前环境不支持 $httpClient.post' });
     });
+  }
+
+  function argNode() {
+    try {
+      var raw = String($argument === undefined || $argument === null ? '' : $argument).trim();
+      raw = raw.replace(/^\[|\]$/g, '').trim();
+      if (!raw) return '';
+      var parts = raw.split(',').map(function (s) { return s.replace(/^["'\s]+|["'\s]+$/g, '').trim(); });
+      return parts[0] || '';
+    } catch (e) { return ''; }
   }
 
   /* ============ 抓包模式：保存浏览器登录态 Cookie ============ */
@@ -118,7 +142,7 @@
     return 'failure';
   }
 
-  async function checkOne(domain, cookie, label) {
+  async function checkOne(domain, cookie, label, node) {
     var tag = label || cookieValue(cookie, 'email') || normalizeDomain(domain);
     var bases = [normalizeDomain(domain) || DEFAULT_DOMAIN];
     for (var k = 0; k < FALLBACK_DOMAINS.length; k++) {
@@ -135,34 +159,43 @@
         'Origin': base,
         'Referer': base + '/user'
       };
-      log('请求 ' + base + '/user/checkin');
-      var r = await httpPost(base + '/user/checkin', headers);
-      if (r.error) { lastErr = r.error; continue; }
-
-      if (r.status === 301 || r.status === 302 || r.status === 303 || r.status === 307 ||
-          (r.headers && r.headers.Location && String(r.headers.Location).indexOf('/auth/login') !== -1)) {
-        return '❌ ' + tag + '：Cookie 已失效，请重新登录抓取';
-      }
-
-      var raw = r.data || '';
-      var data = null;
-      try { data = JSON.parse(raw); } catch (e) {}
-      if (!data || typeof data !== 'object') {
-        if (raw.indexOf('最新域名') !== -1 || raw.indexOf('域名发布页') !== -1) {
-          return '❌ ' + tag + '：' + base + ' 是域名发布页，请登录 ikuuu 最新面板以重新抓取 Cookie';
+      for (var t = 0; t < RETRY_DELAYS.length; t++) {
+        if (RETRY_DELAYS[t] > 0) await sleep(RETRY_DELAYS[t]);
+        log('请求 ' + base + '/user/checkin' + (t > 0 ? '（重试 ' + t + '/' + (RETRY_DELAYS.length - 1) + '）' : '') + (node ? '，节点 ' + node : ''));
+        var r = await httpPost(base + '/user/checkin', headers, node);
+        if (r.error) {
+          lastErr = r.error;
+          log('网络错误: ' + r.error);
+          continue;
         }
-        return '❌ ' + tag + '：签到接口返回非 JSON（HTTP ' + r.status + '），Cookie 可能已失效';
-      }
 
-      var msg = data.msg || JSON.stringify(data).slice(0, 200);
-      var st = classify(data, msg);
-      if (st === 'already') return '✅ ' + tag + '：今天已签到（' + msg + '）';
-      if (st === 'success') return '✅ ' + tag + '：' + msg;
-      return '❌ ' + tag + '：签到失败（' + msg + '）';
+        if (r.status === 301 || r.status === 302 || r.status === 303 || r.status === 307 ||
+            (r.headers && r.headers.Location && String(r.headers.Location).indexOf('/auth/login') !== -1)) {
+          return '❌ ' + tag + '：Cookie 已失效，请重新登录抓取';
+        }
+
+        var raw = r.data || '';
+        var data = null;
+        try { data = JSON.parse(raw); } catch (e) {}
+        if (!data || typeof data !== 'object') {
+          if (raw.indexOf('最新域名') !== -1 || raw.indexOf('域名发布页') !== -1) {
+            return '❌ ' + tag + '：' + base + ' 是域名发布页，请登录 ikuuu 最新面板以重新抓取 Cookie';
+          }
+          return '❌ ' + tag + '：签到接口返回非 JSON（HTTP ' + r.status + '），Cookie 可能已失效';
+        }
+
+        var msg = data.msg || JSON.stringify(data).slice(0, 200);
+        var st = classify(data, msg);
+        if (st === 'already') return '✅ ' + tag + '：今天已签到（' + msg + '）';
+        if (st === 'success') return '✅ ' + tag + '：' + msg;
+        return '❌ ' + tag + '：签到失败（' + msg + '）';
+      }
     }
-    var hint = /certificate|SSL|TLSError/i.test(lastErr)
+    var hint = /Socket closed|Connection reset|Code=7/i.test(lastErr)
+      ? '（连接被对端重置：定时在后台触发时网络尚未就绪，已自动重试；若反复出现，请在「代理节点」填 Loon 策略组名，或把定时时间往后调几分钟）'
+      : /certificate|SSL|TLSError/i.test(lastErr)
       ? '（TLS 证书校验失败：请确认已安装并信任 Loon MITM 证书）'
-      : '（请检查网络与 Loon 运行模式）';
+      : '（请检查网络与 Loon 运行模式；必要时在「代理节点」填 Loon 策略组名）';
     return '❌ ' + tag + '：网络错误 ' + lastErr + hint;
   }
 
@@ -180,10 +213,11 @@
     }
 
     var domain = (saved && saved.domain) || DEFAULT_DOMAIN;
-    log('开始签到，共 ' + cookies.length + ' 个账号，面板 ' + normalizeDomain(domain));
+    var node = argNode();
+    log('开始签到，共 ' + cookies.length + ' 个账号，面板 ' + normalizeDomain(domain) + (node ? '，节点 ' + node : ''));
     var lines = [];
     for (var i = 0; i < cookies.length; i++) {
-      lines.push(await checkOne(domain, cookies[i], ''));
+      lines.push(await checkOne(domain, cookies[i], '', node));
     }
     var title = lines.some(function (l) { return l.indexOf('❌') === 0; }) ? '🛩 ikuuu 签到异常' : '🛩 ikuuu 签到';
     var body = lines.join('\n');
